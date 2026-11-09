@@ -153,6 +153,7 @@ pub async fn auto_p2p_udp_nat_traversal(
             random_src_port = true;
         }
     }
+    crate::progress::report_port_collision(random_src_port || random_dst_port);
     if is_client {
         ttl = super::punching_short_ttl() as u32;
         if ttl == DEFAULT_PUNCHING_SHORT_TTL as u32

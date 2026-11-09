@@ -406,6 +406,7 @@ fn handle_exchange_json(input: &str) -> String {
 /// exported C ABI and can be replaced by strongly typed APIs in the complete
 /// gonc parity milestone.
 pub mod error;
+pub mod progress;
 #[rustfmt::skip]
 pub mod error_codes;
 
@@ -425,8 +426,11 @@ pub mod api {
         budget: Duration,
         call: std::sync::Arc<easyp2p::signal::SignalCall>,
     ) -> Result<types::UdpTunnelResult, easyp2p::udp_tunnel::StartError> {
+        super::progress::report_port_collision(false);
         let tunnel =
-            easyp2p::udp_tunnel::start_udp_tunnel_with_signal(request, budget, Some(call)).await?;
+            easyp2p::udp_tunnel::start_udp_tunnel_with_signal(request, budget, Some(call)).await;
+        super::progress::report_port_collision(false);
+        let tunnel = tunnel?;
         let mut result = tunnel.result;
         let stop = tunnel.stop;
         result.handle_id = handles::register_udp_tunnel(result.clone(), stop);
@@ -460,7 +464,10 @@ pub mod api {
         request: types::UdpTunnelInput,
         budget: Duration,
     ) -> Result<types::UdpTunnelResult, easyp2p::udp_tunnel::StartError> {
-        let tunnel = easyp2p::udp_tunnel::start_udp_tunnel(request, budget).await?;
+        super::progress::report_port_collision(false);
+        let tunnel = easyp2p::udp_tunnel::start_udp_tunnel(request, budget).await;
+        super::progress::report_port_collision(false);
+        let tunnel = tunnel?;
         let mut result = tunnel.result;
         let stop = tunnel.stop;
         result.handle_id = handles::register_udp_tunnel(result.clone(), stop);
