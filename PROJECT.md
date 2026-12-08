@@ -131,7 +131,7 @@ src/
 
 ## 5. 对外接口
 
-### 5.1 C ABI（`feature = "ffi"` 默认关闭；不在主程序源码集成路径上）
+### 5.1 C ABI（`feature = "ffi"` 属库默认 feature 集；不在主程序源码集成路径上）
 
 与 Go punchffi 一一对应（详见 BUILD.md 符号清单），当前无消费者，仅作静态库
 备选保留：
@@ -147,7 +147,8 @@ src/
 ### 5.2 主程序调用面（源码集成，`pub mod api`，无 C ABI、不嵌套 runtime）
 
 客户端 `core/Cargo.toml`：`p2premote-punch = { path = "../../p2premote-punch-rs",
-default-features = false }`（关 ffi feature，无 C ABI 导出）。主程序当前
+default-features = false, features = ["legacy-mqtt", "port-mapping"] }`
+（关 ffi feature，无 C ABI 导出；保留 legacy-mqtt 与 port-mapping）。主程序当前
 （`core/src/gonc_ffi.rs` 的 `*_native` 函数，Linux/Windows 生效）使用的接口：
 
 ```rust
@@ -170,7 +171,8 @@ p2premote_punch::{UdpTunnelInput, UdpTunnelResult, ExchangeInput, ExchangeResult
 `easyp2p::wake::{mqtt_wait, mqtt_hello}`（待命唤醒）、`easyp2p::*`（打洞内核
 全部公开，供深度集成）。
 
-C ABI（§5.1，`ffi` feature，默认关闭）不在主程序源码集成路径上（macOS 亦为
+C ABI（§5.1，`ffi` feature 属库默认 feature 集，主程序以
+default-features = false 关闭）不在主程序源码集成路径上（macOS 亦为
 源码集成，2026-09-12 决策），仅作静态库备选保留。
 
 ## 6. 协议兼容性要点（改动时必须保持）

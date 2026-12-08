@@ -17,14 +17,17 @@ Linux/Windows 客户端已实际走此路径（`core/src/gonc_ffi.rs` 的
 - `api::exchange(ExchangeInput, timeout)`
 - 类型 `p2premote_punch::{UdpTunnelInput, UdpTunnelResult, ExchangeInput, ExchangeResult}`
 
-C ABI（`ffi` feature，默认关闭）当前**无消费者**，仅作静态库备选保留。
+C ABI（`ffi` feature，属库默认 feature 集，客户端以
+default-features = false 关闭）当前**无消费者**，仅作静态库备选保留。
 动态库交付（cdylib + dist DLL/.so）已于 2026-09-11 决策回退并删除；
 **macOS 亦为源码集成**（2026-09-12 决策，客户端 cfg 已扩展，与 Linux/Windows
 同一路径，待 mac 环境编译验证）。
 
 ## 源码集成细节（客户端现状）
 
-- `core/Cargo.toml`：`p2premote-punch = { path = "../../p2premote-punch-rs" }`。
+- `core/Cargo.toml`：`p2premote-punch = { path = "../../p2premote-punch-rs",
+  default-features = false, features = ["legacy-mqtt", "port-mapping"] }`
+  （关 ffi feature，无 C ABI 导出）。
 - `core/src/gonc_ffi.rs` 顶部一行 `#[cfg(target_os = "linux")] use p2premote_punch as _;`
   ——extern "C" 声明不构成 crate 依赖引用，rustc 不会把未使用的依赖带进链接图。
 - `gonc_ffi.rs` 的 15 个 extern 声明与本库 `#[no_mangle]` 导出一一对应，

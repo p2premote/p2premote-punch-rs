@@ -1,4 +1,10 @@
 //! Mirrors punchffi/main_test.go against the exported C ABI.
+//!
+//! Failure JSON follows the shared typed-error format (src/error.rs, commit
+//! f299682): a stable `error_code` plus a human-readable `message`. The legacy
+//! `error` text field was renamed to `message` in the FFI result types
+//! (UdpTunnelResult / ExchangeResult), so rejection-reason assertions below
+//! read `message`.
 #![cfg(feature = "ffi")]
 
 use std::ffi::{CStr, CString};
@@ -62,7 +68,7 @@ fn start_udp_tunnel_rejects_unknown_network() {
         r#"{"token":"tok","network":"tcp9","remote_target_port":51820}"#,
     );
     assert!(!json_bool(&raw, "ok"));
-    let err = json_str(&raw, "error");
+    let err = json_str(&raw, "message");
     assert!(
         err.contains("unsupported network"),
         "unexpected error: {}",
@@ -80,7 +86,7 @@ fn start_udp_tunnel_accepts_any_network() {
         r#"{"token":"tok","network":"any","remote_target_port":51820,"allow_relay":true}"#,
     );
     assert!(!json_bool(&raw, "ok"));
-    let err = json_str(&raw, "error");
+    let err = json_str(&raw, "message");
     assert!(
         err.contains("relay"),
         "network gate should accept any, got: {}",
@@ -95,7 +101,7 @@ fn start_udp_tunnel_rejects_unknown_traversal_mode() {
         r#"{"token":"tok","role_hint":"active","traversal_mode":"fastest","network":"udp4","remote_target_port":51820}"#,
     );
     assert!(!json_bool(&raw, "ok"));
-    let err = json_str(&raw, "error");
+    let err = json_str(&raw, "message");
     assert!(err.contains("traversal_mode"), "unexpected error: {}", err);
 }
 
@@ -106,7 +112,10 @@ fn null_input_returns_error_json() {
         .to_string_lossy()
         .into_owned();
     FreeCString(raw);
-    assert_eq!(out, r#"{"ok":false,"error":"input is null"}"#);
+    assert_eq!(
+        out,
+        r#"{"ok":false,"error_code":"native.input.invalid_argument","message":"input is null"}"#
+    );
 }
 
 #[test]
@@ -202,10 +211,10 @@ fn keypair_reports_platform_support_state() {
 fn exchange_validation() {
     let raw = call(Exchange, r#"{"send_data":"x"}"#);
     assert!(!json_bool(&raw, "ok"));
-    assert!(json_str(&raw, "error").contains("token"));
+    assert!(json_str(&raw, "message").contains("token"));
     let raw = call(Exchange, r#"{"token":"t","role_hint":"wrong"}"#);
     assert!(!json_bool(&raw, "ok"));
-    assert!(json_str(&raw, "error").contains("role_hint"));
+    assert!(json_str(&raw, "message").contains("role_hint"));
 }
 
 #[test]
