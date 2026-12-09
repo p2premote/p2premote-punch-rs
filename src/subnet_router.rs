@@ -413,9 +413,12 @@ fn prepare_linux_router() -> std::result::Result<(), String> {
             ));
         }
     }
-    // Enable-only by design: the previous value is neither recorded nor restored.
-    run_command("sysctl", &["-w", "net.ipv4.ip_forward=1"])
-        .map_err(|e| format!("enable ip_forward failed: {}", e))?;
+    let ip_forward = run_output("sysctl", &["-n", "net.ipv4.ip_forward"])
+        .map_err(|e| format!("read net.ipv4.ip_forward failed: {}", e))?;
+    if ip_forward.trim() != "1" {
+        run_command("sysctl", &["-w", "net.ipv4.ip_forward=1"])
+            .map_err(|e| format!("enable ip_forward failed: {}", e))?;
+    }
     for (table, name, parent) in [
         ("", LINUX_FORWARD_CHAIN, "FORWARD"),
         ("nat", LINUX_NAT_CHAIN, "POSTROUTING"),
