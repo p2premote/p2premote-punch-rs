@@ -532,6 +532,42 @@ pub mod api {
         pub nat: String,
     }
 
+    /// 开启或关闭“绕过虚拟网卡”（忽略 Clash/TUN 虚拟网卡，强制 Socket 走物理网卡出站并使用物理直连 DNS）。
+    pub fn set_bypass_virtual_nic(enabled: bool) {
+        easyp2p::bypass::set_enabled(enabled);
+    }
+
+    /// 查询当前是否已开启“绕过虚拟网卡”。
+    pub fn bypass_virtual_nic_enabled() -> bool {
+        easyp2p::bypass::is_enabled()
+    }
+
+    /// 获取当前最优物理网卡的 IPv4 地址（已过滤虚拟网卡及 198.18.0.0/15）。
+    pub fn physical_ipv4() -> Option<std::net::Ipv4Addr> {
+        easyp2p::bypass::primary_physical_ipv4()
+    }
+
+    /// 检查物理网卡是否具备可用公网 IPv6。
+    pub fn physical_ipv6_available() -> Option<bool> {
+        easyp2p::bypass::physical_ipv6_available()
+    }
+
+    /// 在启用绕过虚拟网卡时经物理网卡直连 DNS 解析域名。
+    pub async fn resolve_host_bypass(
+        host: &str,
+        port: u16,
+        ipv6: bool,
+    ) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        easyp2p::dns::resolve_host_with_bypass(host, port, ipv6, true).await
+    }
+
+    /// 通过绑定物理网卡的 TCP Socket 建立直连（供信令 WebSocket 绕过 TUN 使用）。
+    pub async fn connect_tcp_bypass(
+        target: std::net::SocketAddr,
+    ) -> std::io::Result<tokio::net::TcpStream> {
+        easyp2p::netx::connect_tcp_bind_with_bypass(target, None, false, true).await
+    }
+
     /// Classify the local NAT for the given networks (any of
     /// "udp4"/"tcp4"/"udp6"/"tcp6").
     pub async fn detect_nat(

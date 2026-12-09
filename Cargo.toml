@@ -49,8 +49,17 @@ igd-next = { version = "0.16.2", optional = true, default-features = false, feat
 xmltree = { version = "0.10", optional = true }
 async-trait = { version = "0.1", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock", "Win32_Foundation"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_Registry",
+] }
 
 [profile.release]
 opt-level = 2

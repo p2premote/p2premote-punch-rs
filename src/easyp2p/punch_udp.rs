@@ -52,6 +52,7 @@ struct PunchCtx {
     last_remote: Mutex<Option<SocketAddr>>,
     force_rebind: AtomicBool,
     ttl: AtomicU32,
+    bypass: bool,
 }
 
 impl PunchCtx {
@@ -210,9 +211,10 @@ pub async fn auto_p2p_udp_nat_traversal(
     // particular, do not enable SO_REUSEADDR on Windows; sharing this exact
     // STUN-discovered port can make inbound punch packets land on a different
     // socket and also changes the later close-and-rebind semantics.
+    let bypass = scope.bypass_virtual_nic();
     let std_socket = super::portmap::take_socket(&sess_ctx.port_mappings, local_addr)
         .map(Ok)
-        .unwrap_or_else(|| netx::listen_udp(local_addr, false))
+        .unwrap_or_else(|| netx::listen_udp_with_bypass(local_addr, false, bypass))
         .map_err(|e| {
             P2pError::with_source(
                 ErrorCode::TraversalPunchIoFailed,
@@ -239,6 +241,7 @@ pub async fn auto_p2p_udp_nat_traversal(
         last_remote: Mutex::new(None),
         force_rebind: AtomicBool::new(false),
         ttl: AtomicU32::new(ttl),
+        bypass,
     });
 
     if round > 0 {
@@ -493,7 +496,7 @@ pub async fn auto_p2p_udp_nat_traversal(
                 Err(scope.interruption(ErrorCode::TraversalPunchTimeout))
             } else {
                 crate::p2plog!("P2P(UDP) connection established (RSP)!");
-                finalize_rsp_conn(claim.local, claim.remote, &punch_payload)
+                finalize_rsp_conn(claim.local, claim.remote, &punch_payload, bypass)
                     .await
                     .map_err(|e| {
                         P2pError::with_source(
@@ -521,7 +524,7 @@ pub async fn auto_p2p_udp_nat_traversal(
                 let socket = ctx.close_socket().expect("punch socket is open");
                 let laddr = socket.local_addr().unwrap_or(local_addr);
                 drop(socket);
-                finalize_main_conn(laddr, raddr, force_rebind, &punch_payload)
+                finalize_main_conn(laddr, raddr, force_rebind, &punch_payload, bypass)
                     .await
                     .map_err(|e| {
                         P2pError::with_source(
@@ -590,11 +593,12 @@ async fn finalize_main_conn(
     remote: SocketAddr,
     force_rebind: bool,
     punch_payload: &[u8],
+    bypass: bool,
 ) -> std::io::Result<PunchedConn> {
     let connected = Arc::new(if force_rebind {
-        netx::connected_udp_wildcard(local, remote).await?
+        netx::connected_udp_wildcard_with_bypass(local, remote, bypass).await?
     } else {
-        netx::connected_udp(local, remote).await?
+        netx::connected_udp_with_bypass(local, remote, bypass).await?
     });
     let _ = connected.send(punch_payload).await;
     Ok(PunchedConn {
@@ -610,8 +614,9 @@ async fn finalize_rsp_conn(
     local: SocketAddr,
     remote: SocketAddr,
     punch_payload: &[u8],
+    bypass: bool,
 ) -> std::io::Result<PunchedConn> {
-    let connected = Arc::new(netx::connected_udp(local, remote).await?);
+    let connected = Arc::new(netx::connected_udp_with_bypass(local, remote, bypass).await?);
     let _ = connected.send(punch_payload).await;
     Ok(PunchedConn {
         socket: connected,
@@ -675,7 +680,7 @@ async fn send_ping(
                 crate::p2plog!("UDP sendto permission denied; try rebinding...");
                 let local = socket.local_addr().ok();
                 // Swap the shared socket so the port frees up for the rebind.
-                let rebuilt = local.and_then(|l| netx::tokio_udp(l, false).ok());
+                let rebuilt = local.and_then(|l| netx::tokio_udp_with_bypass(l, false, ctx.bypass).ok());
                 match rebuilt {
                     Some(rebuilt) => {
                         let rebuilt = Arc::new(rebuilt);
@@ -817,7 +822,7 @@ async fn send_rsp_ping(
 
     let bind_ip = local_addr.ip();
     let bind_started = std::time::Instant::now();
-    let std_conns = bind_rsp_sockets(bind_ip, rand_ports, random_port_count).await;
+    let std_conns = bind_rsp_sockets(bind_ip, rand_ports, random_port_count, ctx.bypass).await;
     let mut conns: Vec<Arc<UdpSocket>> = Vec::with_capacity(std_conns.len());
     for std_sock in std_conns {
         if std_sock.set_nonblocking(true).is_err() {
@@ -956,6 +961,7 @@ async fn bind_rsp_sockets(
     bind_ip: std::net::IpAddr,
     ports: Vec<u16>,
     wanted: usize,
+    bypass: bool,
 ) -> Vec<std::net::UdpSocket> {
     #[cfg(windows)]
     {
@@ -968,7 +974,7 @@ async fn bind_rsp_sockets(
                 let mut sockets = Vec::with_capacity(chunk.len());
                 for (offset, port) in chunk.into_iter().enumerate() {
                     let addr = SocketAddr::new(bind_ip, port);
-                    if let Ok(socket) = netx::listen_udp(addr, false) {
+                    if let Ok(socket) = netx::listen_udp_with_bypass(addr, false, bypass) {
                         sockets.push((chunk_index * chunk_size + offset, socket));
                     }
                 }
@@ -993,7 +999,9 @@ async fn bind_rsp_sockets(
             if sockets.len() >= wanted {
                 break;
             }
-            if let Ok(socket) = netx::listen_udp(SocketAddr::new(bind_ip, port), false) {
+            if let Ok(socket) =
+                netx::listen_udp_with_bypass(SocketAddr::new(bind_ip, port), false, bypass)
+            {
                 sockets.push(socket);
             }
         }
@@ -1121,6 +1129,7 @@ mod tests {
             last_remote: Mutex::new(None),
             force_rebind: AtomicBool::new(false),
             ttl: AtomicU32::new(64),
+            bypass: false,
         });
         let scope = Scope::from_timeout(Duration::from_secs(10));
         let (hole_tx, mut hole_rx) = mpsc::channel(1);
@@ -1138,7 +1147,7 @@ mod tests {
         assert!(won, "local echo must be found by the RSP receive set");
 
         let claim = hole_rx.recv().await.expect("winning address pair");
-        let rebound = finalize_rsp_conn(claim.local, claim.remote, &payload)
+        let rebound = finalize_rsp_conn(claim.local, claim.remote, &payload, false)
             .await
             .expect("Go-style close and rebind of winning source port");
         assert_eq!(

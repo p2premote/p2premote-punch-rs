@@ -6,19 +6,8 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "android")]
-use super::android::{search_gateway, Protected as Tokio};
-#[cfg(target_os = "android")]
+use super::android::{search_gateway_with_bypass, with_http_context, Protected as Tokio};
 use igd_next::{aio::Gateway, PortMappingProtocol::UDP, SearchOptions};
-#[cfg(not(target_os = "android"))]
-use igd_next::{
-    aio::{
-        tokio::{search_gateway, Tokio},
-        Gateway,
-    },
-    PortMappingProtocol::UDP,
-    SearchOptions,
-};
 use tokio::sync::{oneshot, watch};
 use tokio::time::{sleep, timeout};
 
@@ -79,7 +68,7 @@ pub fn set_enabled(enabled: bool) {
 }
 
 type Igd = Gateway<Tokio>;
-type Cache = HashMap<Ipv4Addr, (Instant, Option<Igd>)>;
+type Cache = HashMap<(Ipv4Addr, bool), (Instant, Option<Igd>)>;
 static GATEWAYS: OnceLock<Mutex<Cache>> = OnceLock::new();
 static LEASES: OnceLock<tokio::sync::Mutex<HashMap<SocketAddr, Weak<MappingLease>>>> =
     OnceLock::new();
@@ -137,16 +126,28 @@ pub async fn discover(scope: &Scope, networks: &[String]) -> Discovery {
     let Some(_discovery_guard) = super::android::DiscoveryGuard::begin() else {
         return Discovery(HashMap::new());
     };
-    let interfaces = if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|iface| iface.ip());
-    discover_interfaces(scope, interfaces, |ip| async move {
-        search_gateway(SearchOptions {
-            bind_addr: SocketAddr::from((ip, 0)),
-            timeout: Some(DISCOVERY_BUDGET),
-            ..Default::default()
-        })
+    let bypass = scope.bypass_virtual_nic();
+    let interfaces: Vec<IpAddr> = if bypass {
+        super::super::bypass::physical_ipv4_addrs()
+            .into_iter()
+            .map(IpAddr::V4)
+            .collect()
+    } else {
+        if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|iface| iface.ip())
+            .collect()
+    };
+    discover_interfaces(scope, interfaces, move |ip| async move {
+        search_gateway_with_bypass(
+            SearchOptions {
+                bind_addr: SocketAddr::from((ip, 0)),
+                timeout: Some(DISCOVERY_BUDGET),
+                ..Default::default()
+            },
+            bypass,
+        )
         .await
         .ok()
     })
@@ -172,6 +173,7 @@ where
             _ => None,
         })
         .collect();
+    let bypass = scope.bypass_virtual_nic();
     let mut found = HashMap::new();
     let mut tasks = tokio::task::JoinSet::new();
     for ip in ips.into_iter().take(16) {
@@ -179,7 +181,7 @@ where
             .get_or_init(Default::default)
             .lock()
             .unwrap()
-            .get(&ip)
+            .get(&(ip, bypass))
             .cloned();
         if let Some((at, gateway)) = cached.filter(|(at, _)| at.elapsed() < CACHE_TTL) {
             let _ = at;
@@ -195,7 +197,7 @@ where
                 .get_or_init(Default::default)
                 .lock()
                 .unwrap()
-                .insert(ip, (Instant::now(), gateway.clone()));
+                .insert((ip, bypass), (Instant::now(), gateway.clone()));
             (ip, gateway)
         });
     }
@@ -260,25 +262,54 @@ fn next_renewal(
     (now + retry < valid_until).then_some(retry)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn create(
     local: SocketAddr,
     gateway: Igd,
     interest: &oneshot::Sender<Option<Arc<MappingLease>>>,
 ) -> Option<Arc<MappingLease>> {
-    create_with_period(
+    create_with_bypass(local, gateway, interest, super::super::bypass::is_enabled()).await
+}
+
+async fn create_with_bypass(
+    local: SocketAddr,
+    gateway: Igd,
+    interest: &oneshot::Sender<Option<Arc<MappingLease>>>,
+    bypass: bool,
+) -> Option<Arc<MappingLease>> {
+    create_with_period_and_bypass(
         local,
         gateway,
         interest,
         Duration::from_secs(u64::from(LEASE_SECONDS / 2)),
+        bypass,
     )
     .await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn create_with_period(
     local: SocketAddr,
     gateway: Igd,
     interest: &oneshot::Sender<Option<Arc<MappingLease>>>,
     renew_after: Duration,
+) -> Option<Arc<MappingLease>> {
+    create_with_period_and_bypass(
+        local,
+        gateway,
+        interest,
+        renew_after,
+        super::super::bypass::is_enabled(),
+    )
+    .await
+}
+
+async fn create_with_period_and_bypass(
+    local: SocketAddr,
+    gateway: Igd,
+    interest: &oneshot::Sender<Option<Arc<MappingLease>>>,
+    renew_after: Duration,
+    bypass: bool,
 ) -> Option<Arc<MappingLease>> {
     let registry = LEASES.get_or_init(Default::default);
     let mut leases = registry.lock().await;
@@ -291,9 +322,18 @@ async fn create_with_period(
             return Some(lease);
         }
     }
-    let reserved = super::super::netx::listen_udp(local, false).ok()?;
+    let source_ip = match local.ip() {
+        IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_loopback() => Some(ip),
+        _ => None,
+    };
+    let reserved = super::super::netx::listen_udp_with_bypass(local, false, bypass).ok()?;
     LAST_ATTEMPT.store(3, Ordering::SeqCst);
-    let external_ip = match timeout(REQUEST_BUDGET, gateway.get_external_ip()).await {
+    let external_ip = match timeout(
+        REQUEST_BUDGET,
+        with_http_context(source_ip, bypass, gateway.get_external_ip()),
+    )
+    .await
+    {
         Ok(Ok(ip)) => ip,
         error => {
             crate::p2pevent!("upnp: WAN lookup failed local={} result={:?}", local, error);
@@ -311,7 +351,11 @@ async fn create_with_period(
     // Finite leases are mandatory: permanent-only gateways use STUN fallback.
     let port = match timeout(
         REQUEST_BUDGET,
-        gateway.add_any_port(UDP, local, LEASE_SECONDS, "p2pRemote UDP"),
+        with_http_context(
+            source_ip,
+            bypass,
+            gateway.add_any_port(UDP, local, LEASE_SECONDS, "p2pRemote UDP"),
+        ),
     )
     .await
     {
@@ -357,14 +401,27 @@ async fn create_with_period(
                 _ = &mut released => break,
                 _ = setting.changed() => break,
                 _ = sleep(renew_in) => {
-                    let renewed = timeout(REQUEST_BUDGET, gateway.add_port(UDP, port, local, LEASE_SECONDS, "p2pRemote UDP")).await;
+                    let renewed = timeout(
+                        REQUEST_BUDGET,
+                        with_http_context(
+                            source_ip,
+                            bypass,
+                            gateway.add_port(UDP, port, local, LEASE_SECONDS, "p2pRemote UDP"),
+                        ),
+                    )
+                    .await;
                     if matches!(renewed, Ok(Ok(()))) {
                         valid_until = Instant::now() + Duration::from_secs(u64::from(LEASE_SECONDS));
                     }
-                    let wan = timeout(REQUEST_BUDGET, gateway.get_external_ip()).await;
+                    let wan = timeout(
+                        REQUEST_BUDGET,
+                        with_http_context(source_ip, bypass, gateway.get_external_ip()),
+                    )
+                    .await;
                     if matches!(wan, Ok(Ok(ip)) if ip != external.ip()) {
                         crate::p2pevent!("upnp: WAN changed; retiring mapping local={}", local);
-                        GATEWAYS.get_or_init(Default::default).lock().unwrap().remove(&match local.ip() { IpAddr::V4(ip) => ip, _ => unreachable!() });
+                        let key_ip = match local.ip() { IpAddr::V4(ip) => ip, _ => unreachable!() };
+                        GATEWAYS.get_or_init(Default::default).lock().unwrap().remove(&(key_ip, bypass));
                         break;
                     }
                     let next = next_renewal(matches!(renewed, Ok(Ok(()))), matches!(wan, Ok(Ok(_))), Instant::now(), valid_until, renew_after);
@@ -376,7 +433,11 @@ async fn create_with_period(
             }
         }
         active.store(false, Ordering::SeqCst);
-        let removed = timeout(REQUEST_BUDGET, gateway.remove_port(UDP, port)).await;
+        let removed = timeout(
+            REQUEST_BUDGET,
+            with_http_context(source_ip, bypass, gateway.remove_port(UDP, port)),
+        )
+        .await;
         crate::p2pevent!(
             "upnp: mapping released local={} deleted={}",
             local,
@@ -413,9 +474,10 @@ pub async fn augment(
         // drop the resulting lease, so a successful late reply is cleaned up.
         let (tx, rx) = oneshot::channel();
         let work = WorkerGuard::new();
+        let bypass = scope.bypass_virtual_nic();
         tokio::spawn(async move {
             let _work = work;
-            let lease = create(local, gateway, &tx).await;
+            let lease = create_with_bypass(local, gateway, &tx, bypass).await;
             let _ = tx.send(lease);
         });
         pending.spawn(async move { rx.await.ok().flatten() });

@@ -11,6 +11,14 @@ pub const UDP_FORWARD_BUF: usize = 65535;
 /// net.ListenUDP equivalent, optionally with SO_REUSEADDR (netx.ControlUDP).
 /// IPv6 binds are v6-only, mirroring Go's "udp6" sockets.
 pub fn listen_udp(bind: SocketAddr, reuse_addr: bool) -> io::Result<StdUdpSocket> {
+    listen_udp_with_bypass(bind, reuse_addr, super::bypass::is_enabled())
+}
+
+pub fn listen_udp_with_bypass(
+    bind: SocketAddr,
+    reuse_addr: bool,
+    bypass: bool,
+) -> io::Result<StdUdpSocket> {
     let domain = if bind.is_ipv6() {
         Domain::IPV6
     } else {
@@ -18,13 +26,15 @@ pub fn listen_udp(bind: SocketAddr, reuse_addr: bool) -> io::Result<StdUdpSocket
     };
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     super::socketprotect::protect_socket_bound(&socket, &bind);
+    let effective_bind =
+        super::bypass::prepare_outbound_socket_with_bypass(SockRef::from(&socket), bind, None, bypass)?;
     if reuse_addr {
         socket.set_reuse_address(true)?;
     }
-    if bind.is_ipv6() {
+    if effective_bind.is_ipv6() {
         socket.set_only_v6(true)?;
     }
-    socket.bind(&socket2::SockAddr::from(bind))?;
+    socket.bind(&socket2::SockAddr::from(effective_bind))?;
     // Go's net package disables both PORT_UNREACHABLE and NET_UNREACHABLE
     // reporting for every UDP socket (net/fd_windows.go). Mirror both ioctls;
     // otherwise Windows can surface WSAECONNRESET (10054) or WSAENETRESET
@@ -79,7 +89,15 @@ pub fn set_udp_ttl(socket: &tokio::net::UdpSocket, ttl: u32) -> io::Result<()> {
 
 /// Create an unconnected bound socket as a tokio UdpSocket.
 pub fn tokio_udp(bind: SocketAddr, reuse_addr: bool) -> io::Result<tokio::net::UdpSocket> {
-    let std_sock = listen_udp(bind, reuse_addr)?;
+    tokio_udp_with_bypass(bind, reuse_addr, super::bypass::is_enabled())
+}
+
+pub fn tokio_udp_with_bypass(
+    bind: SocketAddr,
+    reuse_addr: bool,
+    bypass: bool,
+) -> io::Result<tokio::net::UdpSocket> {
+    let std_sock = listen_udp_with_bypass(bind, reuse_addr, bypass)?;
     std_sock.set_nonblocking(true)?;
     tokio::net::UdpSocket::from_std(std_sock)
 }
@@ -90,6 +108,14 @@ pub async fn connected_udp(
     local: SocketAddr,
     remote: SocketAddr,
 ) -> io::Result<tokio::net::UdpSocket> {
+    connected_udp_with_bypass(local, remote, super::bypass::is_enabled()).await
+}
+
+pub async fn connected_udp_with_bypass(
+    local: SocketAddr,
+    remote: SocketAddr,
+    bypass: bool,
+) -> io::Result<tokio::net::UdpSocket> {
     let domain = if local.is_ipv6() {
         Domain::IPV6
     } else {
@@ -97,7 +123,13 @@ pub async fn connected_udp(
     };
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     super::socketprotect::protect_socket_bound(&socket, &local);
-    socket.bind(&socket2::SockAddr::from(local))?;
+    let effective_local = super::bypass::prepare_outbound_socket_with_bypass(
+        SockRef::from(&socket),
+        local,
+        Some(remote),
+        bypass,
+    )?;
+    socket.bind(&socket2::SockAddr::from(effective_local))?;
     #[cfg(windows)]
     configure_windows_udp_error_reporting(&socket)?;
     socket.set_nonblocking(true)?;
@@ -113,6 +145,14 @@ pub async fn connected_udp_wildcard(
     local: SocketAddr,
     remote: SocketAddr,
 ) -> io::Result<tokio::net::UdpSocket> {
+    connected_udp_wildcard_with_bypass(local, remote, super::bypass::is_enabled()).await
+}
+
+pub async fn connected_udp_wildcard_with_bypass(
+    local: SocketAddr,
+    remote: SocketAddr,
+    bypass: bool,
+) -> io::Result<tokio::net::UdpSocket> {
     let wildcard = match local {
         SocketAddr::V4(v4) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, v4.port())),
         SocketAddr::V6(v6) => SocketAddr::V6(std::net::SocketAddrV6::new(
@@ -122,12 +162,44 @@ pub async fn connected_udp_wildcard(
             0,
         )),
     };
-    connected_udp(wildcard, remote).await
+    let domain = if wildcard.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    super::socketprotect::protect_socket_bound(&socket, &wildcard);
+    if bypass && !remote.ip().is_loopback() {
+        let items = super::bypass::physical_interfaces();
+        if let Some(iface) = super::bypass::select_interface_for_ip(&items, local.ip()) {
+            super::bypass::bind_socket_to_interface(
+                SockRef::from(&socket),
+                iface,
+                wildcard.is_ipv6(),
+            )?;
+        }
+    }
+    socket.bind(&socket2::SockAddr::from(wildcard))?;
+    #[cfg(windows)]
+    configure_windows_udp_error_reporting(&socket)?;
+    socket.set_nonblocking(true)?;
+    let std_sock: StdUdpSocket = socket.into();
+    let tokio_sock = tokio::net::UdpSocket::from_std(std_sock)?;
+    tokio_sock.connect(remote).await?;
+    Ok(tokio_sock)
 }
 
 /// netx.ControlTCP listen side: SO_REUSEADDR (+ SO_REUSEPORT on unix) TCP
 /// listener for simultaneous-open punching.
 pub fn listen_tcp(bind: SocketAddr, reuse: bool) -> io::Result<TcpListener> {
+    listen_tcp_with_bypass(bind, reuse, super::bypass::is_enabled())
+}
+
+pub fn listen_tcp_with_bypass(
+    bind: SocketAddr,
+    reuse: bool,
+    bypass: bool,
+) -> io::Result<TcpListener> {
     let domain = if bind.is_ipv6() {
         Domain::IPV6
     } else {
@@ -136,16 +208,18 @@ pub fn listen_tcp(bind: SocketAddr, reuse: bool) -> io::Result<TcpListener> {
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     #[cfg(target_os = "android")]
     super::socketprotect::protect_socket_bound(&socket, &bind);
+    let effective_bind =
+        super::bypass::prepare_outbound_socket_with_bypass(SockRef::from(&socket), bind, None, bypass)?;
     if reuse {
         socket.set_reuse_address(true)?;
         #[cfg(unix)]
         socket.set_reuse_port(true)?;
     }
-    if bind.is_ipv6() {
+    if effective_bind.is_ipv6() {
         // Go's net package keeps "tcp6" listeners v6-only.
         socket.set_only_v6(true)?;
     }
-    socket.bind(&socket2::SockAddr::from(bind))?;
+    socket.bind(&socket2::SockAddr::from(effective_bind))?;
     socket.listen(1024)?;
     Ok(TcpListener::from(socket))
 }
@@ -157,6 +231,15 @@ pub async fn connect_tcp_bind(
     bind: Option<SocketAddr>,
     reuse: bool,
 ) -> io::Result<tokio::net::TcpStream> {
+    connect_tcp_bind_with_bypass(target, bind, reuse, super::bypass::is_enabled()).await
+}
+
+pub async fn connect_tcp_bind_with_bypass(
+    target: SocketAddr,
+    bind: Option<SocketAddr>,
+    reuse: bool,
+    bypass: bool,
+) -> io::Result<tokio::net::TcpStream> {
     let socket = if target.is_ipv6() {
         tokio::net::TcpSocket::new_v6()
     } else {
@@ -167,13 +250,31 @@ pub async fn connect_tcp_bind(
         Some(address) => super::socketprotect::protect_socket_bound(&socket, &address),
         None => super::socketprotect::protect_socket(&socket),
     }
+    let requested_bind = bind.unwrap_or_else(|| {
+        if target.is_ipv6() {
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                std::net::Ipv6Addr::UNSPECIFIED,
+                0,
+                0,
+                0,
+            ))
+        } else {
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+        }
+    });
+    let effective_bind = super::bypass::prepare_outbound_socket_with_bypass(
+        SockRef::from(&socket),
+        requested_bind,
+        Some(target),
+        bypass,
+    )?;
     if reuse {
         let _ = socket.set_reuseaddr(true);
         #[cfg(unix)]
         let _ = socket.set_reuseport(true);
     }
-    if let Some(bind) = bind {
-        socket.bind(bind)?;
+    if bind.is_some() || !effective_bind.ip().is_unspecified() {
+        socket.bind(effective_bind)?;
     }
     socket.connect(target).await
 }

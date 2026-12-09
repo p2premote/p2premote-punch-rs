@@ -298,7 +298,7 @@ async fn discovery_filters_interfaces_deduplicates_and_reuses_positive_and_negat
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(result.0.len(), 1);
     GATEWAYS.get().unwrap().lock().unwrap().insert(
-        first,
+        (first, false),
         (Instant::now() - CACHE_TTL - Duration::from_secs(1), None),
     );
     let count = calls.clone();
@@ -327,7 +327,7 @@ async fn discovery_early_exits_cancellation_timeout_and_task_failure() {
                 .unwrap()
                 .lock()
                 .unwrap()
-                .insert(ip, (Instant::now(), None));
+                .insert((ip, false), (Instant::now(), None));
         }
     }
     assert!(discover(&scope(), &["udp4".into()]).await.0.is_empty());
@@ -720,7 +720,7 @@ async fn renewal_success_wan_change_and_delete_failures_retire_the_lease() {
         let local = local();
         let (interest, _rx) = oneshot::channel();
         GATEWAYS.get().unwrap().lock().unwrap().insert(
-            Ipv4Addr::LOCALHOST,
+            (Ipv4Addr::LOCALHOST, false),
             (Instant::now(), Some(router.gateway.clone())),
         );
         let lease = create_with_period(
@@ -743,7 +743,7 @@ async fn renewal_success_wan_change_and_delete_failures_retire_the_lease() {
             .unwrap()
             .lock()
             .unwrap()
-            .contains_key(&Ipv4Addr::LOCALHOST));
+            .contains_key(&(Ipv4Addr::LOCALHOST, false)));
         drop(lease);
         set_enabled(true);
     }

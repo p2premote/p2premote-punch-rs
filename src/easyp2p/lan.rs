@@ -163,7 +163,16 @@ fn negotiate_transport(a: &str, b: &str) -> String {
     }
 }
 
-fn best_local_ip_for_remote(remote_ip: &str) -> Option<String> {
+fn best_local_ip_for_remote(remote_ip: &str, bypass: bool) -> Option<String> {
+    if bypass {
+        if let Ok(remote) = remote_ip.parse::<Ipv4Addr>() {
+            if !remote.is_loopback() {
+                if let Some(ip) = super::bypass::physical_local_ipv4_for_remote(remote) {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+    }
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     let target = format!("{}:1", remote_ip);
     sock.connect(target).ok()?;
@@ -176,10 +185,12 @@ struct LanMcast {
     socket: Arc<UdpSocket>,
     group: SocketAddrV4,
     iface_addrs: Vec<Ipv4Addr>,
+    /// 开启绕过虚拟网卡时，每张物理网卡上的每个有效 IPv4 维护一个固定绑定在 `(v4, 19730)` 的持久收发 Socket。
+    iface_sockets: Vec<(super::bypass::PhysicalInterface, Ipv4Addr, Arc<UdpSocket>)>,
 }
 
 impl LanMcast {
-    fn new() -> std::io::Result<LanMcast> {
+    fn new(bypass: bool) -> std::io::Result<LanMcast> {
         let group = Ipv4Addr::new(239, 255, 255, 250);
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_reuse_address(true)?;
@@ -193,7 +204,31 @@ impl LanMcast {
         socket.set_nonblocking(true)?;
 
         let mut iface_addrs = Vec::new();
-        if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        let mut iface_sockets = Vec::new();
+        if bypass {
+            for phys in super::bypass::physical_interfaces() {
+                let addrs: Vec<Ipv4Addr> = if phys.ipv4_addrs.is_empty() {
+                    phys.ipv4.into_iter().collect()
+                } else {
+                    phys.ipv4_addrs.clone()
+                };
+                for v4 in addrs {
+                    if !super::bypass::is_usable_physical_ipv4(v4) {
+                        continue;
+                    }
+                    if !iface_addrs.contains(&v4) && socket.join_multicast_v4(&group, &v4).is_ok() {
+                        iface_addrs.push(v4);
+                    }
+                    if let Ok(std_tx) =
+                        super::bypass::create_lan_interface_socket(&phys, v4, LAN_MULTICAST_PORT)
+                    {
+                        if let Ok(tx_sock) = UdpSocket::from_std(std_tx) {
+                            iface_sockets.push((phys.clone(), v4, Arc::new(tx_sock)));
+                        }
+                    }
+                }
+            }
+        } else if let Ok(ifaces) = if_addrs::get_if_addrs() {
             for iface in ifaces {
                 if let std::net::IpAddr::V4(v4) = iface.ip() {
                     if v4.is_loopback() || v4.is_unspecified() {
@@ -214,6 +249,7 @@ impl LanMcast {
             socket: Arc::new(UdpSocket::from_std(socket.into())?),
             group: SocketAddrV4::new(group, LAN_MULTICAST_PORT),
             iface_addrs,
+            iface_sockets,
         })
     }
 
@@ -232,6 +268,41 @@ impl LanMcast {
 
     async fn send_to(&self, data: &[u8], dst: Option<SocketAddr>) {
         if let Some(dst) = dst {
+            if !self.iface_sockets.is_empty() {
+                if let SocketAddr::V4(v4) = dst {
+                    if !v4.ip().is_loopback() && !v4.ip().is_multicast() {
+                        let phys_list: Vec<_> = self
+                            .iface_sockets
+                            .iter()
+                            .map(|(p, _, _)| p.clone())
+                            .collect();
+                        if let Some(matched) = super::bypass::select_route_for_target(
+                            &phys_list,
+                            std::net::IpAddr::V4(*v4.ip()),
+                        ) {
+                            let target_local = match matched.matched_local_ip {
+                                Some(std::net::IpAddr::V4(ip)) => Some(ip),
+                                _ => matched.iface.ipv4,
+                            };
+                            let found = target_local
+                                .and_then(|lip| {
+                                    self.iface_sockets.iter().find(|(p, ip, _)| {
+                                        p.index_v4 == matched.iface.index_v4 && *ip == lip
+                                    })
+                                })
+                                .or_else(|| {
+                                    self.iface_sockets
+                                        .iter()
+                                        .find(|(p, _, _)| p.index_v4 == matched.iface.index_v4)
+                                });
+                            if let Some((_, _, sock)) = found {
+                                let _ = sock.send_to(data, dst).await;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             let _ = self.socket.send_to(data, dst).await;
         }
     }
@@ -250,40 +321,55 @@ fn spawn_dispatcher(
     mc: Arc<LanMcast>,
     stop: Arc<crate::easyp2p::CancelToken>,
     key: [u8; 32],
-) -> (Dispatch, tokio::task::JoinHandle<()>) {
+) -> (Dispatch, Vec<tokio::task::JoinHandle<()>>) {
     let (beacon_tx, beacon_rx) = mpsc::channel(32);
     let (response_tx, response_rx) = mpsc::channel(32);
     let (confirm_tx, confirm_rx) = mpsc::channel(32);
     let (ack_tx, ack_rx) = mpsc::channel(32);
-    let task = tokio::spawn(async move {
-        let mut buf = vec![0u8; 4096];
-        loop {
-            let received = tokio::select! {
-                _ = stop.cancelled() => return,
-                r = mc.socket.recv_from(&mut buf) => r,
-            };
-            let Ok((n, src)) = received else { return };
-            let Some(msg) = lan_decode(&key, &buf[..n]) else {
-                continue;
-            };
-            let pkt = (msg, src);
-            match pkt.0.kind.as_str() {
-                "B" => {
-                    let _ = beacon_tx.try_send(pkt);
+
+    let mut sockets = Vec::with_capacity(1 + mc.iface_sockets.len());
+    sockets.push(mc.socket.clone());
+    for (_, _, s) in &mc.iface_sockets {
+        sockets.push(s.clone());
+    }
+
+    let mut tasks = Vec::with_capacity(sockets.len());
+    for sock in sockets {
+        let stop = stop.clone();
+        let beacon_tx = beacon_tx.clone();
+        let response_tx = response_tx.clone();
+        let confirm_tx = confirm_tx.clone();
+        let ack_tx = ack_tx.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let received = tokio::select! {
+                    _ = stop.cancelled() => return,
+                    r = sock.recv_from(&mut buf) => r,
+                };
+                let Ok((n, src)) = received else { return };
+                let Some(msg) = lan_decode(&key, &buf[..n]) else {
+                    continue;
+                };
+                let pkt = (msg, src);
+                match pkt.0.kind.as_str() {
+                    "B" => {
+                        let _ = beacon_tx.try_send(pkt);
+                    }
+                    "R" => {
+                        let _ = response_tx.try_send(pkt);
+                    }
+                    "C" => {
+                        let _ = confirm_tx.try_send(pkt);
+                    }
+                    "A" => {
+                        let _ = ack_tx.try_send(pkt);
+                    }
+                    _ => {}
                 }
-                "R" => {
-                    let _ = response_tx.try_send(pkt);
-                }
-                "C" => {
-                    let _ = confirm_tx.try_send(pkt);
-                }
-                "A" => {
-                    let _ = ack_tx.try_send(pkt);
-                }
-                _ => {}
             }
-        }
-    });
+        }));
+    }
     (
         Dispatch {
             beacon: beacon_rx,
@@ -291,7 +377,7 @@ fn spawn_dispatcher(
             confirm: confirm_rx,
             ack: ack_rx,
         },
-        task,
+        tasks,
     )
 }
 
@@ -308,14 +394,14 @@ pub async fn lan_discover(
     let self_nonces: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let punch_port: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
 
-    let mc = Arc::new(LanMcast::new().map_err(|e| {
+    let mc = Arc::new(LanMcast::new(scope.bypass_virtual_nic()).map_err(|e| {
         P2pError::new(
             ErrorCode::TraversalLanProbeFailed,
             format!("bind {}:{}: {}", LAN_MULTICAST_IP, LAN_MULTICAST_PORT, e),
         )
     })?);
     let stop = Arc::new(crate::easyp2p::CancelToken::new());
-    let (mut dispatch, dispatcher) = spawn_dispatcher(mc.clone(), stop.clone(), key);
+    let (mut dispatch, dispatchers) = spawn_dispatcher(mc.clone(), stop.clone(), key);
 
     let (result_tx, mut result_rx) =
         mpsc::channel::<std::result::Result<LanDiscoverResult, P2pError>>(2);
@@ -387,7 +473,7 @@ pub async fn lan_discover(
             Err(P2pError::new(ErrorCode::TraversalLanProbeTimeout, "LAN discovery timeout"))
         }
     };
-    for task in [initiator, responder, dispatcher] {
+    for task in [initiator, responder].into_iter().chain(dispatchers) {
         task.abort();
         let _ = task.await;
     }
@@ -476,7 +562,7 @@ async fn lan_initiator(
         }
     };
 
-    let local_ip = best_local_ip_for_remote(&resp.0.ip).unwrap_or_default();
+    let local_ip = best_local_ip_for_remote(&resp.0.ip, scope.bypass_virtual_nic()).unwrap_or_default();
     let final_tp = negotiate_transport(tp, &resp.0.transport);
     let port = take_punch_port(punch_port)?;
     crate::p2plog!(
@@ -554,7 +640,7 @@ async fn lan_responder(
                     let Some(b): Option<LanBeacon> = lan_unmarshal(&msg) else { continue };
                     if b.session_id != sid || self_nonces.lock().unwrap().contains(&b.nonce_a) { continue; }
                     let remote_ip = src.ip().to_string();
-                    let Some(local_ip) = best_local_ip_for_remote(&remote_ip) else { continue };
+                    let Some(local_ip) = best_local_ip_for_remote(&remote_ip, scope.bypass_virtual_nic()) else { continue };
                     if local_ip == remote_ip { continue; }
                     break (b, src, remote_ip, local_ip);
                 }
@@ -722,6 +808,7 @@ mod tests {
             socket: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
             group: SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), peer_addr.port()),
             iface_addrs: Vec::new(),
+            iface_sockets: Vec::new(),
         });
         let key = lan_derive_key("short-lan-test");
         let (beacon_tx, mut beacon_rx) = mpsc::channel(1);

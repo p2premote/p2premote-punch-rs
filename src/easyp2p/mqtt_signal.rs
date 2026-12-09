@@ -87,6 +87,211 @@ pub fn parse_mqtt_server(input: &str) -> Result<BrokerConfig> {
     })
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_matches(['[', ']']);
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// 在绕过虚拟网卡模式下，为 rumqttc 启动本机回环 TCP 桥接：
+/// A 与 AAAA 各自独立受 DNS 子预算约束并流式交付结果——任一地址族返回可用地址即启动交错错峰拨号，
+/// 另一地址族慢响应或超时绝不丢弃已解析地址。
+async fn spawn_mqtt_bypass_bridge(
+    host: String,
+    port: u16,
+    cancel: CancelToken,
+) -> std::io::Result<u16> {
+    const BRIDGE_DIAL_BUDGET: Duration = Duration::from_secs(6);
+    const DNS_FAMILY_BUDGET: Duration = Duration::from_millis(2000);
+    const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
+    const STAGGER_DELAY: Duration = Duration::from_millis(200);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let local_port = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = cancel.cancelled() => return,
+                res = listener.accept() => res,
+            };
+            let Ok((mut local, _)) = accepted else {
+                return;
+            };
+            let host = host.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                let deadline = std::time::Instant::now() + BRIDGE_DIAL_BUDGET;
+                let (dns_tx, mut dns_rx) = mpsc::channel::<(bool, Vec<std::net::SocketAddr>)>(2);
+                for is_v6 in [false, true] {
+                    let tx = dns_tx.clone();
+                    let host = host.clone();
+                    tokio::spawn(async move {
+                        let list = tokio::time::timeout(
+                            DNS_FAMILY_BUDGET,
+                            super::dns::resolve_host_with_bypass(&host, port, is_v6, true),
+                        )
+                        .await
+                        .ok()
+                        .and_then(std::result::Result::ok)
+                        .unwrap_or_default();
+                        let _ = tx.send((is_v6, list)).await;
+                    });
+                }
+                drop(dns_tx);
+
+                let mut queue_v4 = std::collections::VecDeque::new();
+                let mut queue_v6 = std::collections::VecDeque::new();
+                let mut seen = HashSet::new();
+                let mut dns_pending = 2usize;
+                let mut prefer_v4_next = true;
+
+                // 等待首个可用地址族交付；若仅一族返回则给另一族最多 50ms 合并窗口（RFC 8305）即开拨。
+                let mut first_arrived = false;
+                while dns_pending > 0 {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let wait = if first_arrived {
+                        rem.min(RESOLUTION_DELAY)
+                    } else {
+                        rem
+                    };
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        msg = tokio::time::timeout(wait, dns_rx.recv()) => match msg {
+                            Ok(Some((is_v6, list))) => {
+                                dns_pending -= 1;
+                                for addr in list {
+                                    if seen.insert(addr) {
+                                        if is_v6 {
+                                            queue_v6.push_back(addr);
+                                        } else {
+                                            queue_v4.push_back(addr);
+                                        }
+                                    }
+                                }
+                                if !queue_v4.is_empty() || !queue_v6.is_empty() {
+                                    first_arrived = true;
+                                }
+                            }
+                            Ok(None) => {
+                                dns_pending = 0;
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+
+                let pop_next = |q4: &mut std::collections::VecDeque<std::net::SocketAddr>,
+                                q6: &mut std::collections::VecDeque<std::net::SocketAddr>,
+                                pref_v4: &mut bool|
+                 -> Option<std::net::SocketAddr> {
+                    let addr = if *pref_v4 {
+                        q4.pop_front().or_else(|| q6.pop_front())
+                    } else {
+                        q6.pop_front().or_else(|| q4.pop_front())
+                    };
+                    if addr.is_some() {
+                        *pref_v4 = !*pref_v4;
+                    }
+                    addr
+                };
+
+                let mut set = tokio::task::JoinSet::new();
+                let mut upstream = None;
+
+                loop {
+                    if let Some(target) = pop_next(&mut queue_v4, &mut queue_v6, &mut prefer_v4_next) {
+                        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                        if !rem.is_zero() {
+                            set.spawn(async move {
+                                tokio::time::timeout(
+                                    rem,
+                                    super::netx::connect_tcp_bind_with_bypass(
+                                        target, None, false, true,
+                                    ),
+                                )
+                                .await
+                                .ok()
+                                .and_then(std::result::Result::ok)
+                            });
+                        }
+                    }
+
+                    if set.is_empty() && queue_v4.is_empty() && queue_v6.is_empty() && dns_pending == 0 {
+                        break;
+                    }
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let has_queued = !queue_v4.is_empty() || !queue_v6.is_empty();
+                    let wait = if has_queued { rem.min(STAGGER_DELAY) } else { rem };
+
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            set.abort_all();
+                            return;
+                        }
+                        dns_msg = dns_rx.recv(), if dns_pending > 0 => match dns_msg {
+                            Some((is_v6, list)) => {
+                                dns_pending -= 1;
+                                for addr in list {
+                                    if seen.insert(addr) {
+                                        if is_v6 {
+                                            queue_v6.push_back(addr);
+                                        } else {
+                                            queue_v4.push_back(addr);
+                                        }
+                                    }
+                                }
+                            }
+                            None => {
+                                dns_pending = 0;
+                            }
+                        },
+                        res = tokio::time::timeout(wait, set.join_next()), if !set.is_empty() => match res {
+                            Ok(Some(Ok(Some(stream)))) => {
+                                set.abort_all();
+                                upstream = Some(stream);
+                                break;
+                            }
+                            Ok(Some(_)) => continue,
+                            Ok(None) => {}
+                            Err(_) => {
+                                if !has_queued && dns_pending == 0 {
+                                    break;
+                                }
+                            }
+                        },
+                        _ = tokio::time::sleep(wait), if set.is_empty() && !has_queued => {
+                            break;
+                        }
+                    }
+                }
+                set.abort_all();
+
+                let Some(mut remote) = upstream else {
+                    drop(local);
+                    return;
+                };
+                tokio::select! {
+                    _ = cancel.cancelled() => {}
+                    _ = tokio::io::copy_bidirectional(&mut local, &mut remote) => {}
+                }
+            });
+        }
+    });
+    Ok(local_port)
+}
+
 #[allow(dead_code)]
 pub struct ExchangeOutcome {
     pub data: String,
@@ -144,6 +349,7 @@ impl MqttSignalSession {
             connected_once: AtomicBool::new(false),
         });
 
+        let bypass = scope.bypass_virtual_nic();
         {
             let (fail_tx, mut fail_rx) = mpsc::channel(session.brokers.len());
             let (ready_tx, mut ready_rx) = mpsc::channel::<()>(session.brokers.len());
@@ -154,7 +360,7 @@ impl MqttSignalSession {
                 let fail_tx = fail_tx.clone();
                 let ready_tx = ready_tx.clone();
                 tokio::spawn(async move {
-                    s.broker_loop(config, index, client_id, fail_tx, ready_tx)
+                    s.broker_loop(config, index, client_id, fail_tx, ready_tx, bypass)
                         .await;
                 });
             }
@@ -212,14 +418,39 @@ impl MqttSignalSession {
         client_id: String,
         fail_tx: mpsc::Sender<()>,
         ready_tx: mpsc::Sender<()>,
+        bypass: bool,
     ) {
-        let mut opts = MqttOptions::new(client_id.clone(), config.host.clone(), config.port);
+        // 开启绕过虚拟网卡且 broker 非回环地址时，通过本机回环 TCP 桥接将 rumqttc 的出站连接
+        // 导向物理网卡直连 DNS + 绑定物理接口的 TCP Socket，保持 MQTT 协议与重连语义完全不变。
+        let (connect_host, connect_port) = if bypass && !is_loopback_host(&config.host) {
+            match spawn_mqtt_bypass_bridge(config.host.clone(), config.port, self.cancel.clone())
+                .await
+            {
+                Ok(port) => ("127.0.0.1".to_string(), port),
+                Err(err) => {
+                    crate::p2plog!(
+                        "[MQTT-DIAG] broker#{} bypass bridge bind failed ({}); falling back to direct",
+                        index,
+                        err
+                    );
+                    (config.host.clone(), config.port)
+                }
+            }
+        } else {
+            (config.host.clone(), config.port)
+        };
+
+        let mut opts = MqttOptions::new(client_id.clone(), connect_host, connect_port);
         opts.set_keep_alive(Duration::from_secs(30));
         opts.set_clean_session(true);
         if let (Some(user), Some(pass)) = (&config.username, &config.password) {
             opts.set_credentials(user.clone(), pass.clone());
         }
         let (client, mut eventloop) = AsyncClient::new(opts, 64);
+        if bypass {
+            // 与桥接拨号预算（6s）对齐并预留 MQTT CONNECT/CONNACK 握手余量（默认 5s 过紧）。
+            eventloop.network_options.set_connection_timeout(10);
+        }
         let mut reported_failure = false;
 
         loop {

@@ -836,14 +836,15 @@ pub async fn start_udp_tunnel_with_signal(
         probe_budget,
         external.is_some() && traversal_mode == TRAVERSAL_MODE_LAN,
     );
+    let effective_bypass = req.bypass_virtual_nic || super::bypass::is_enabled();
     let scope = match &external {
         Some(call) => {
             if !call.matches_uid(&req.token) || !call.call_id().starts_with("network/") {
                 return Err(StartError::plain("signal_context_mismatch"));
             }
-            call.scope(budget)
+            call.scope(budget).with_bypass(effective_bypass)
         }
-        None => Scope::from_timeout(budget),
+        None => Scope::from_timeout(budget).with_bypass(effective_bypass),
     };
 
     let (conn_info, attempt, decision) = establish_udp_tunnel_p2p(
@@ -969,7 +970,8 @@ async fn dial_udp_forward(
 ) -> std::io::Result<UdpSocket> {
     let mut last_err: Option<std::io::Error> = None;
     for _ in 0..8 {
-        let socket = netx::tokio_udp(listen_addr, true)?;
+        // 本地转发 Socket 用于与本机 WireGuard 通信，按调用方原始监听地址绑定，不改写为物理网卡。
+        let socket = netx::tokio_udp_with_bypass(listen_addr, true, false)?;
         let local = socket.local_addr()?;
         if local.port() != target_addr.port() {
             return Ok(socket);

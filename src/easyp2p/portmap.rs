@@ -4,7 +4,16 @@ use super::Scope;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-#[cfg(all(feature = "port-mapping", any(test, target_os = "android")))]
+#[cfg(all(
+    feature = "port-mapping",
+    any(
+        test,
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android"
+    )
+))]
 mod android;
 #[cfg(all(feature = "port-mapping", target_os = "android"))]
 pub use android::set_discovery_hook;

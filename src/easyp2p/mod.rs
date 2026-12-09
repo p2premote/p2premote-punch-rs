@@ -1,7 +1,9 @@
 //! Rust port of easyp2p: gonc NAT-traversal engine used by the WGVPN FFI.
 
+pub mod bypass;
 pub mod candidates;
 pub mod crypto;
+pub mod dns;
 pub mod exchange;
 pub mod lan;
 #[cfg(feature = "legacy-mqtt")]
@@ -272,6 +274,7 @@ impl Default for CancelToken {
 pub struct Scope {
     pub deadline: Instant,
     cancel: Option<Arc<CancelToken>>,
+    bypass_virtual_nic: bool,
 }
 
 impl Scope {
@@ -292,7 +295,17 @@ impl Scope {
         Scope {
             deadline: Instant::now() + timeout,
             cancel: None,
+            bypass_virtual_nic: bypass::is_enabled(),
         }
+    }
+
+    pub fn bypass_virtual_nic(&self) -> bool {
+        self.bypass_virtual_nic
+    }
+
+    pub fn with_bypass(mut self, bypass_virtual_nic: bool) -> Self {
+        self.bypass_virtual_nic = bypass_virtual_nic;
+        self
     }
 
     pub fn remaining(&self) -> Duration {
@@ -322,6 +335,7 @@ impl Scope {
         Scope {
             deadline: candidate.min(self.deadline),
             cancel: self.cancel.clone(),
+            bypass_virtual_nic: self.bypass_virtual_nic,
         }
     }
 

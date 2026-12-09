@@ -37,6 +37,8 @@ pub struct UdpTunnelInput {
     pub remote_target_port: i32,
     #[serde(default)]
     pub allow_relay: bool,
+    #[serde(default)]
+    pub bypass_virtual_nic: bool,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]

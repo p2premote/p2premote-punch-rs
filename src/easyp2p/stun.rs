@@ -93,14 +93,20 @@ pub struct UdpMux {
     pub(crate) socket: Arc<tokio::net::UdpSocket>,
     routes: Arc<Mutex<HashMap<SocketAddr, Vec<mpsc::Sender<Vec<u8>>>>>>,
     reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    bypass: bool,
 }
 
 impl UdpMux {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn bind(local: SocketAddr) -> std::io::Result<Arc<UdpMux>> {
+        Self::bind_with_bypass(local, super::bypass::is_enabled())
+    }
+
+    pub fn bind_with_bypass(local: SocketAddr, bypass: bool) -> std::io::Result<Arc<UdpMux>> {
         // SO_REUSEADDR: attempt loops rebind the same local port while a
         // previous attempt's socket may still be draining; Linux/Android
         // fail the bind with EADDRINUSE otherwise (Windows ignores it).
-        let socket = netx::tokio_udp(local, true)?;
+        let socket = netx::tokio_udp_with_bypass(local, true, bypass)?;
         let socket = Arc::new(socket);
         let routes = Arc::new(Mutex::new(
             HashMap::<SocketAddr, Vec<mpsc::Sender<Vec<u8>>>>::new(),
@@ -135,6 +141,7 @@ impl UdpMux {
             socket,
             routes,
             reader_task: Mutex::new(Some(reader_task)),
+            bypass,
         }))
     }
 
@@ -154,7 +161,7 @@ impl UdpMux {
         // (netx.UDPSessionDialer dummies a UDP connect for this).
         let mux_local = self.local_addr();
         let local_ip = if mux_local.ip().is_unspecified() {
-            dummy_local_ip(remote).unwrap_or(mux_local.ip())
+            dummy_local_ip(remote, self.bypass).unwrap_or(mux_local.ip())
         } else {
             mux_local.ip()
         };
@@ -179,7 +186,16 @@ fn local_any() -> SocketAddr {
     SocketAddr::V4(std::net::SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
 }
 
-fn dummy_local_ip(remote: SocketAddr) -> Option<IpAddr> {
+fn dummy_local_ip(remote: SocketAddr, bypass: bool) -> Option<IpAddr> {
+    if bypass && !remote.ip().is_loopback() {
+        return super::bypass::primary_physical_interface(remote.is_ipv6()).and_then(|iface| {
+            if remote.is_ipv6() {
+                iface.ipv6.map(IpAddr::V6)
+            } else {
+                iface.ipv4.map(IpAddr::V4)
+            }
+        });
+    }
     let sock = std::net::UdpSocket::bind(match remote {
         SocketAddr::V4(_) => "0.0.0.0:0",
         SocketAddr::V6(_) => "[::]:0",
@@ -451,13 +467,14 @@ async fn resolve_stun_target(
     host: &str,
     port: &str,
     ipv6: bool,
+    bypass: bool,
 ) -> std::result::Result<SocketAddr, String> {
-    use tokio::net::lookup_host;
-    let target = format!("{}:{}", host, port);
-    let addrs: Vec<SocketAddr> = lookup_host(target)
+    let port_num: u16 = port
+        .parse()
+        .map_err(|_| format!("invalid port: {}", port))?;
+    let addrs = super::dns::resolve_host_with_bypass(host, port_num, ipv6, bypass)
         .await
-        .map_err(|e| format!("resolve failed: {}", e))?
-        .collect();
+        .map_err(|e| format!("resolve failed: {}", e))?;
     addrs
         .into_iter()
         .find(|a| a.is_ipv6() == ipv6)
@@ -469,6 +486,7 @@ async fn dial_stun_conn(
     server: &str,
     bind: Option<SocketAddr>,
     udp_mux: Option<&Arc<UdpMux>>,
+    bypass: bool,
 ) -> std::result::Result<StunConn, String> {
     // server may be "host:port?p2?p3" (netx.DialRace syntax).
     let mut parts = server.split('?');
@@ -480,15 +498,15 @@ async fn dial_stun_conn(
     let is_tcp = network.starts_with("tcp");
     let is_ipv6 = network.ends_with('6');
     if is_tcp {
-        let primary = resolve_stun_target(&host, &port_str, is_ipv6).await?;
+        let primary = resolve_stun_target(&host, &port_str, is_ipv6, bypass).await?;
         let mut targets = vec![primary];
         for extra in &extra_ports {
-            if let Ok(addr) = resolve_stun_target(&host, extra, is_ipv6).await {
+            if let Ok(addr) = resolve_stun_target(&host, extra, is_ipv6, bypass).await {
                 targets.push(addr);
             }
         }
         if targets.len() == 1 {
-            let stream = dial_tcp_bind(targets[0], bind).await?;
+            let stream = dial_tcp_bind(targets[0], bind, bypass).await?;
             return Ok(StunConn {
                 local_addr: stream.local_addr().map_err(|e| e.to_string())?,
                 remote_addr: targets[0],
@@ -501,7 +519,7 @@ async fn dial_stun_conn(
             let tx = tx.clone();
             let bind = bind;
             tokio::spawn(async move {
-                if let Ok(stream) = dial_tcp_bind(target, bind).await {
+                if let Ok(stream) = dial_tcp_bind(target, bind, bypass).await {
                     let _ = tx.send(stream).await;
                 }
             });
@@ -517,7 +535,7 @@ async fn dial_stun_conn(
         }
     } else {
         let mux = udp_mux.ok_or("no udp mux")?;
-        let primary = resolve_stun_target(&host, &port_str, is_ipv6).await?;
+        let primary = resolve_stun_target(&host, &port_str, is_ipv6, bypass).await?;
         if extra_ports.is_empty() {
             let conn = mux.connect(primary).await.map_err(|e| e.to_string())?;
             Ok(StunConn {
@@ -533,7 +551,7 @@ async fn dial_stun_conn(
             let mut local = local_any();
             for target_port in std::iter::once(port_str.as_str()).chain(extra_ports.iter().copied())
             {
-                if let Ok(addr) = resolve_stun_target(&host, target_port, is_ipv6).await {
+                if let Ok(addr) = resolve_stun_target(&host, target_port, is_ipv6, bypass).await {
                     if let Ok(conn) = mux.connect(addr).await {
                         local = conn.local_addr();
                         remotes.push(addr);
@@ -576,26 +594,11 @@ async fn dial_stun_conn(
 async fn dial_tcp_bind(
     target: SocketAddr,
     bind: Option<SocketAddr>,
+    bypass: bool,
 ) -> std::result::Result<tokio::net::TcpStream, String> {
-    let socket = if target.is_ipv6() {
-        tokio::net::TcpSocket::new_v6()
-    } else {
-        tokio::net::TcpSocket::new_v4()
-    }
-    .map_err(|e| e.to_string())?;
-    #[cfg(target_os = "android")]
-    match bind {
-        Some(address) => super::socketprotect::protect_socket_bound(&socket, &address),
-        None => super::socketprotect::protect_socket(&socket),
-    }
-    // netx.ControlTCP: SO_REUSEADDR + SO_REUSEPORT before bind.
-    let _ = socket.set_reuseaddr(true);
-    #[cfg(unix)]
-    let _ = socket.set_reuseport(true);
-    if let Some(bind) = bind {
-        socket.bind(bind).map_err(|e| e.to_string())?;
-    }
-    socket.connect(target).await.map_err(|e| e.to_string())
+    netx::connect_tcp_bind_with_bypass(target, bind, true, bypass)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// GetPublicIPsContext: probe all servers for one network concurrently.
@@ -637,6 +640,7 @@ pub async fn get_public_ips(
         None
     };
 
+    let bypass = phase_scope.bypass_virtual_nic();
     if !is_tcp {
         let mux_local = bind_addr.unwrap_or_else(|| {
             if is_ipv6 {
@@ -645,7 +649,7 @@ pub async fn get_public_ips(
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
             }
         });
-        let mux = UdpMux::bind(mux_local).map_err(|e| {
+        let mux = UdpMux::bind_with_bypass(mux_local, bypass).map_err(|e| {
             P2pError::with_source(
                 ErrorCode::TraversalNatDetectionIoFailed,
                 "error binding UDP address",
@@ -714,6 +718,7 @@ pub async fn get_public_ips(
                 &spec_addr,
                 bind_addr,
                 mux_ref.as_ref(),
+                bypass,
             )
             .await
             {

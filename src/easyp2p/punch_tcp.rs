@@ -89,6 +89,7 @@ struct PunchShared {
     workers: tokio::sync::Semaphore,
     payload: Vec<u8>,
     is_client: bool,
+    bypass: bool,
 }
 
 impl PunchShared {
@@ -203,7 +204,7 @@ async fn try_connect(
     let Ok(_permit) = permit else { return false };
     let stream = tokio::select! {
         _ = sh.stop.wait() => return false,
-        dial = tokio::time::timeout(timeout, netx::connect_tcp_bind(target, local, reuse)) => match dial {
+        dial = tokio::time::timeout(timeout, netx::connect_tcp_bind_with_bypass(target, local, reuse, sh.bypass)) => match dial {
             Ok(Ok(stream)) => stream,
             _ => return false,
         },
@@ -605,8 +606,9 @@ pub async fn auto_p2p_tcp_nat_traversal(
         Duration::from_secs(25)
     };
 
+    let bypass = scope.bypass_virtual_nic();
     // Listener is bound before the round sync (Go order).
-    let std_listener = netx::listen_tcp(local_addr, true).map_err(|e| {
+    let std_listener = netx::listen_tcp_with_bypass(local_addr, true, bypass).map_err(|e| {
         P2pError::with_source(ErrorCode::TraversalPunchIoFailed, "failed to listen", e)
     })?;
     std_listener
@@ -666,6 +668,7 @@ pub async fn auto_p2p_tcp_nat_traversal(
         workers: tokio::sync::Semaphore::new(MAX_WORKERS),
         payload: super::crypto::derive_key_for_payload(session_uid, false),
         is_client,
+        bypass,
     });
 
     let plan = DialPlan {
